@@ -14796,6 +14796,7 @@ impl Meter {
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
+            tracing::info!("mesh benchmark present intervals in us: {times:?}");
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
             steps.sort_unstable();
