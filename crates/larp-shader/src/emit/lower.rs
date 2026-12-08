@@ -14861,7 +14861,6 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
@@ -14869,25 +14868,39 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
+        let corner_mask = super::corner_index_mask();
+        let invalid = written.and_then(|n| packed_mesh_cull_mask(n, corner_mask));
+        let packed = if let Some(invalid) = invalid {
+            let mask = self.s.m.i32(invalid);
+            let bad = self.s.m.bin(c, Bin::And, x, mask);
+            let keep = self.s.m.cmp(c, pred::EQ, bad, z);
+            self.s.m.select(c, keep, x, z)
+        } else {
+            x
+        };
+        let mask = self.s.m.i32(corner_mask);
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
+            let shift = self.s.m.i32(10 * k as u32);
+            let i = self.s.m.bin(c, Bin::LShr, packed, shift);
+            *slot = self.s.m.bin(c, Bin::And, i, mask);
+        }
+        if invalid.is_none() {
+            let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
-                culled = self.s.m.bin(c, Bin::Or, culled, past);
+                for i in indices {
+                    let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                    culled = self.s.m.bin(c, Bin::Or, culled, past);
+                }
             }
-            *slot = i;
-        }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
+            for i in &mut indices {
+                *i = self.s.m.select(c, culled, z, *i);
+            }
         }
         let void = self.s.t.void;
         self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &[flat, indices[0], indices[1], indices[2]]);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -15711,6 +15724,38 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
     let t = ma as i32;
     rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
+}
+
+/// With a power-of-two vertex count, any high index bit in any corner
+/// rejects the triangle. Ignore edge flags when the index mask excludes them.
+fn packed_mesh_cull_mask(vertices: u32, corner_mask: u32) -> Option<u32> {
+    if !vertices.is_power_of_two() {
+        return None;
+    }
+    let high = corner_mask & !(vertices - 1);
+    Some((1 << 31) | high | (high << 10) | (high << 20))
+}
+
+#[cfg(test)]
+#[test]
+fn packed_cull_matches_each_corner_and_the_primitive_flag() {
+    for corner_mask in [0x1ff, 0x3ff] {
+        for vertices in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
+            let mask = packed_mesh_cull_mask(vertices, corner_mask).unwrap();
+            for shift in [0, 10, 20] {
+                for index in 0..1024 {
+                    for flags in [0, 1 << 30, 1 << 31, 3 << 30] {
+                        let packed = (index << shift) | flags;
+                        let expected = flags >> 31 != 0 || (index & corner_mask) >= vertices;
+                        assert_eq!(packed & mask != 0, expected);
+                    }
+                }
+            }
+        }
+        for vertices in [0, 3, 127, 255] {
+            assert_eq!(packed_mesh_cull_mask(vertices, corner_mask), None);
+        }
+    }
 }
 
 #[cfg(test)]
