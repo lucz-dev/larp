@@ -283,7 +283,21 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+struct FileLifetime {
+    // The title and queued reads hold independent references to the instance.
+    title_refs: AtomicU32,
+    outstanding: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl FileLifetime {
+    fn new() -> Self {
+        Self { title_refs: AtomicU32::new(1), outstanding: Mutex::new(0), idle: Condvar::new() }
+    }
+}
+
 struct File {
+    lifetime: FileLifetime,
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
@@ -302,7 +316,7 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        File { lifetime: FileLifetime::new(), file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -391,10 +405,28 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
+extern "system" fn add_ref_file(this: *const Instance<File>) -> u32 {
+    // SAFETY: the caller holds a title reference.
+    add_ref_instance(this);
+    unsafe { &*this }.state.lifetime.title_refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
+    // SAFETY: the caller's instance reference stays live through the wait.
+    let lifetime = &unsafe { &*this }.state.lifetime;
+    let left = lifetime.title_refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        let pending = lifetime.outstanding.lock().unwrap_or_else(|e| e.into_inner());
+        drop(lifetime.idle.wait_while(pending, |n| *n != 0).unwrap_or_else(|e| e.into_inner()));
+    }
+    release(this);
+    left
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
-    add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
+    add_ref_file as *const (),
+    release_file as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
@@ -487,7 +519,7 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
-    /// Weighted round robin: each class's virtual time (bytes × cost), and
+    /// Weighted round robin: each class's virtual time (bytes Ãƒâ€” cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
     clock: [u64; 3],
@@ -506,7 +538,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRead, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -524,7 +556,7 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRead,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -553,14 +585,14 @@ fn total_ram_gib() -> Option<u64> {
 /// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
 ///
 /// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
+/// D3D12 pipeline compilation (~400Ã¢â‚¬â€œ600 MiB working set per compile worker,
 /// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
 /// default, plus per-worker decode allocations and thread stacks). Bounding
 /// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
+/// on high-core-count, 16Ã¢â‚¬â€œ32 GiB PCs while workers run at
 /// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
@@ -837,7 +869,10 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(mut request, into) => {
+                    request.submit();
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -1008,6 +1043,63 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // The title's packages need neither, so requests with them fail.
 
+/// Owns the file from enqueue to completion or cancellation. Only submitted
+/// reads count as outstanding I/O: waiting for an unsubmitted request in
+/// Release could deadlock the thread that would submit or close its queue.
+struct QueuedRead {
+    request: Request,
+    submitted: bool,
+}
+
+impl QueuedRead {
+    fn new(request: Request) -> Self {
+        let read = Self { request, submitted: false };
+        if let Some(file) = read.file() {
+            add_ref_instance(file);
+        }
+        read
+    }
+
+    fn file(&self) -> Option<&Instance<File>> {
+        // Other source types (including physical pages) may not be file pointers.
+        if self.request.options & !(ZLIB | BCPACK) != 0 {
+            return None;
+        }
+        // SAFETY: a supported file request supplies our file object or null.
+        // At enqueue the caller holds it; afterwards this read owns a reference.
+        unsafe { self.request.source.cast::<Instance<File>>().as_ref() }
+    }
+
+    fn submit(&mut self) {
+        if let Some(file) = self.file() {
+            *file.state.lifetime.outstanding.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            self.submitted = true;
+        }
+    }
+}
+
+impl std::ops::Deref for QueuedRead {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
+impl Drop for QueuedRead {
+    fn drop(&mut self) {
+        if let Some(file) = self.file() {
+            if self.submitted {
+                let lifetime = &file.state.lifetime;
+                let mut n = lifetime.outstanding.lock().unwrap_or_else(|e| e.into_inner());
+                *n -= 1;
+                if *n == 0 { lifetime.idle.notify_all(); }
+            }
+            release(self.request.source.cast::<Instance<File>>().cast_mut());
+        }
+    }
+}
+
 enum Command {
     /// A read, with where its address destination lies, asked at its
     /// enqueue (`larp_gpu::mips::destination`; none for page
@@ -1015,7 +1107,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRead, Option<Destination>),
     Status(Status),
 }
 
@@ -1049,7 +1141,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRead::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1286,8 +1378,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: the queued read retains this file object through completion.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
@@ -1420,7 +1511,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: the queued read retains this file object while the worker uses it.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
@@ -1555,6 +1646,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            lifetime: FileLifetime::new(),
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -1635,6 +1727,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            lifetime: FileLifetime::new(),
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -1755,6 +1848,75 @@ mod queue_tests {
     }
 
     #[test]
+    fn file_release_waits_for_submitted_reads_and_unsubmitted_reads_keep_the_file() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-lifetime-{}", std::process::id()));
+        std::fs::write(&path, b"archive").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state).cast::<Instance<File>>();
+        let request = Request { source: file.cast(), ..test_req(7, 0) };
+        let unsubmitted = QueuedRead::new(request);
+        let mut lanes = test_lanes(1024);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(QueuedRead::new(request), None));
+        lanes.submit(1);
+        let job = lanes.start().unwrap();
+
+        // A non-final guest release must return even while I/O is pending.
+        assert_eq!(add_ref_file(file), 2);
+        assert_eq!(release_file(file), 1);
+        let address = file as usize;
+        std::thread::scope(|scope| {
+            let closer = scope.spawn(move || release_file(address as *mut Instance<File>));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let held = unsubmitted.file().unwrap();
+            while held.state.lifetime.title_refs.load(Ordering::Acquire) != 0 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(!closer.is_finished());
+            let mut out = [0; 7];
+            read_from(&job.request, &mut out).unwrap();
+            assert_eq!(&out, b"archive");
+            lanes.finish(&job, Ok(()));
+            drop(job);
+            assert_eq!(closer.join().unwrap(), 0);
+        });
+
+        let mut out = [0; 7];
+        read_from(&unsubmitted, &mut out).unwrap();
+        assert_eq!(&out, b"archive");
+        assert_eq!(unsubmitted.file().unwrap().refs.load(Ordering::Acquire), 1);
+        drop(unsubmitted);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cancelling_queued_file_reads_releases_their_holds() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-cancel-{}", std::process::id()));
+        std::fs::write(&path, b"archive").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state).cast::<Instance<File>>();
+        let request = Request { source: file.cast(), ..test_req(7, 0) };
+        let q = queue_for_test();
+        enqueue_request(q, &request);
+        // Submit without waking workers, under the scheduler lock, then queue one more.
+        let id = unsafe { (*q).state.id };
+        let scheduler = scheduler().unwrap();
+        // The outstanding hold must be released whether a worker wins the race or close drains it.
+        {
+            let mut lanes = scheduler.lock();
+            lanes.submit(id);
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.unsubmitted.push(Command::Read(QueuedRead::new(request), None));
+        }
+        close(q);
+        release(q);
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        assert_eq!(release_file(file), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn submit_keeps_command_capacity_and_global_read_order_across_batches() {
         let mut lanes = test_lanes(32 << 20);
         lanes.lanes.insert(1, Lane::new(0, 8));
@@ -1766,7 +1928,7 @@ mod queue_tests {
             for item in 0..4 {
                 let mut request = test_req(16, 0);
                 request.tag = (batch * 4 + item) as u64;
-                lane.unsubmitted.push(Command::Read(request, None));
+                lane.unsubmitted.push(Command::Read(QueuedRead::new(request), None));
             }
             if id == 1 {
                 let held = *capacity.get_or_insert(lane.unsubmitted.capacity());
@@ -1812,9 +1974,9 @@ mod queue_tests {
         lanes.lanes.insert(1, Lane::new(0, 8));
         for _ in 0..3 {
             let lane = lanes.lanes.get_mut(&1).unwrap();
-            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(Command::Read(QueuedRead::new(test_req(16, 0)), None));
             lane.unsubmitted.push(test_status(array, 0));
-            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(Command::Read(QueuedRead::new(test_req(16, 0)), None));
             lane.unsubmitted.push(test_status(array, 1));
             lanes.submit(1);
             assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
@@ -1854,7 +2016,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(QueuedRead::new(test_req(source_size, 0)), None));
         lanes.submit(id);
     }
 
