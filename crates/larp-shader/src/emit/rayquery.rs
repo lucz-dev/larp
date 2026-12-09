@@ -577,19 +577,33 @@ fn emit_ray_valid(
     origin: [V; 3],
     direction: [V; 3],
 ) -> (V, V) {
-    let (mut valid, clamped_tmin) = if clamp_tmin {
-        let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
+    let clamped_tmin = if clamp_tmin {
         let zero_f = s.m.f32(0);
         // `fcmp ogt(tmin, +0.0)` with `select` guarantees `-0.0`, negative subnormals,
         // and NaN produce canonical `+0.0` (`0x0000_0000`) across all drivers (some
         // drivers implement DXIL `FMax(0.0, -0.0)` using `maxss` and return `-0.0`).
         let tmin_pos = s.m.cmp(c, pred::OGT, tmin, zero_f);
-        let clamped_tmin = s.m.select(c, tmin_pos, tmin, zero_f);
-        let in_order = s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
-        (s.m.bin(c, Bin::And, tmin_ord, in_order), clamped_tmin)
+        s.m.select(c, tmin_pos, tmin, zero_f)
     } else {
-        (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
+        tmin
     };
+
+    // Float comparisons may flush subnormals while the values passed to
+    // TraceRayInline retain them. Order the non-negative FP32 encodings exactly.
+    let min_bits = s.m.cast(c, Cast::Bitcast, clamped_tmin, s.t.i32);
+    let max_bits = s.m.cast(c, Cast::Bitcast, tmax, s.t.i32);
+    let zero = s.m.i32(0);
+    let negative_zero = s.m.i32((-0.0f32).to_bits());
+    let max_is_negative_zero = s.m.cmp(c, pred::EQ, max_bits, negative_zero);
+    let max_bits = s.m.select(c, max_is_negative_zero, zero, max_bits);
+    let infinity = s.m.i32(f32::INFINITY.to_bits());
+    let max_valid = s.m.cmp(c, pred::IULE, max_bits, infinity);
+    let in_order = s.m.cmp(c, pred::IULE, min_bits, max_bits);
+    let mut valid = s.m.bin(c, Bin::And, max_valid, in_order);
+    if clamp_tmin {
+        let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
+        valid = s.m.bin(c, Bin::And, valid, tmin_ord);
+    }
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);
         valid = s.m.bin(c, Bin::And, valid, ordered);
